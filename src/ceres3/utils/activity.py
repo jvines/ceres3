@@ -207,6 +207,82 @@ def merge_echelle(spec, wav_idx=0, flux_idx=5, err_idx=6, snr_idx=8):
     return wavelength, flux, error
 
 
+# Outer fraction of each order dropped before the blaze-corrected merge (the flat
+# division blows up there), and the trim used when measuring order-to-order scales.
+DEBLAZED_TRIM = 0.10
+DEBLAZED_TRIM_OVERLAP = 0.05
+
+
+def merge_echelle_deblazed(spec, wav_idx=0, flux_idx=3, ivar_idx=4, snr_idx=8,
+                           trim=DEBLAZED_TRIM, trim_overlap=DEBLAZED_TRIM_OVERLAP):
+    """Merge the blaze-corrected, NOT continuum-normalised plane into one 1D spectrum.
+
+    Plane 3 of the CERES cube (flux / normalised flat) keeps the shape of the
+    stellar continuum, including Balmer wings hundreds of Angstrom wide that the
+    order-by-order normalisation of plane 5 flattens. It is not on one scale
+    from order to order (steps of 5-25 % in the overlaps on FEROS), so each order
+    is multiplied by one constant, the median flux ratio to its redder neighbour
+    over their overlap, chained from the reddest order; a constant per order
+    leaves line wings untouched. The outer ``trim`` of every order is dropped.
+    The orders are then stitched at the S/N crossover like ``merge_echelle``.
+
+    Returns wavelength, flux and 1-sigma error (from the inverse variance plane).
+    """
+    spec = np.array(spec, dtype=float, copy=True)
+    W, F, V, S = spec[wav_idx], spec[flux_idx], spec[ivar_idx], spec[snr_idx]
+    n_orders = W.shape[0]
+
+    def good(o):
+        return (W[o] > 0) & np.isfinite(W[o]) & np.isfinite(F[o]) & (F[o] != 0)
+
+    def trimmed(o, t):
+        g = good(o)
+        if not g.any():
+            return np.array([]), np.array([])
+        w, f = W[o][g], F[o][g]
+        lo, hi = w.min(), w.max()
+        k = (w > lo + t * (hi - lo)) & (w < hi - t * (hi - lo))
+        p = np.argsort(w[k])
+        return w[k][p], f[k][p]
+
+    med = np.array([np.median(W[o][good(o)]) if good(o).any() else np.nan for o in range(n_orders)])
+    order = [o for o in np.argsort(-np.nan_to_num(med, nan=-np.inf))]
+    scale = np.ones(n_orders)
+    for j in range(1, n_orders):
+        r, b = order[j - 1], order[j]
+        scale[b] = scale[r]
+        wr, fr = trimmed(r, trim_overlap)
+        wb, fb = trimmed(b, trim_overlap)
+        if len(wr) < 2 or len(wb) < 2:
+            continue
+        lo, hi = max(wr[0], wb[0]), min(wr[-1], wb[-1])
+        m = (wb > lo) & (wb < hi)
+        if m.sum() < 20:
+            continue
+        q = np.interp(wb[m], wr, fr) / fb[m]
+        q = q[np.isfinite(q) & (q > 0)]
+        if len(q) >= 20:
+            scale[b] = scale[r] * np.median(q)
+
+    for o in range(n_orders):
+        g = good(o)
+        if g.any():
+            lo, hi = W[o][g].min(), W[o][g].max()
+            cut = ~((W[o] > lo + trim * (hi - lo)) & (W[o] < hi - trim * (hi - lo)))
+            F[o][cut] = np.nan
+            V[o][cut] = 0.0
+            S[o][cut] = 0.0
+        F[o] *= scale[o]
+        V[o] /= scale[o] ** 2
+
+    wavelength, flux, ivar = merge_echelle(spec, wav_idx=wav_idx, flux_idx=flux_idx,
+                                           err_idx=ivar_idx, snr_idx=snr_idx)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        error = np.where(ivar > 0, 1.0 / np.sqrt(ivar), np.inf)
+    keep = (wavelength > 0) & np.isfinite(flux) & np.isfinite(error)
+    return wavelength[keep], flux[keep], error[keep]
+
+
 def compute_activity(spec, instrument='feros', output_1d_path=None, teff=None,
                      rv_kms=None):
     """Compute all activity indicators from an echelle spectrum array.
@@ -305,8 +381,21 @@ def compute_activity(spec, instrument='feros', output_1d_path=None, teff=None,
             col_err = pyfits.Column(name='ERROR', format='D', array=error)
             hdu = pyfits.BinTableHDU.from_columns([col_wav, col_flx, col_err])
             hdu.header['EXTNAME'] = 'SPECTRUM_1D'
-            primary = pyfits.PrimaryHDU()
-            hdul = pyfits.HDUList([primary, hdu])
+            hdu.header['FLUXTYPE'] = ('normalised', 'continuum-normalised (cube plane 5)')
+            hdus = [pyfits.PrimaryHDU(), hdu]
+            if spec.ndim == 3 and spec.shape[0] > 8:
+                # Blaze-corrected, not normalised (cube plane 3): keeps the Balmer
+                # wings that spectroscopic Teff/logg fits read.
+                wd, fd, ed = merge_echelle_deblazed(spec)
+                if len(wd) >= 100:
+                    hd = pyfits.BinTableHDU.from_columns([
+                        pyfits.Column(name='WAVELENGTH', format='D', array=wd, unit='Angstrom'),
+                        pyfits.Column(name='FLUX', format='D', array=fd),
+                        pyfits.Column(name='ERROR', format='D', array=ed)])
+                    hd.header['EXTNAME'] = 'SPECTRUM_1D_FLUX'
+                    hd.header['FLUXTYPE'] = ('blaze-corrected', 'cube plane 3, orders scaled, not normalised')
+                    hdus.append(hd)
+            hdul = pyfits.HDUList(hdus)
             hdul.writeto(output_1d_path, overwrite=True)
             result['spectrum_1d_path'] = output_1d_path
         except Exception:

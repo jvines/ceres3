@@ -236,3 +236,61 @@ def test_cube_is_measured_in_air_rest_frame():
     unshifted = compute_activity(cube)
     assert abs(shifted['halpha'] - rest['halpha']) < 0.01 * rest['halpha']
     assert unshifted['halpha'] > rest['halpha'] * 1.5
+
+
+# ── blaze-corrected (not normalised) 1-D product ──────────────────────────
+
+
+def _multi_order_cube(n_orders=6, steps=(1.0, 1.15, 0.85, 1.2, 0.9, 1.05)):
+    """Orders of a star with a 200-A-wide Balmer-like wing on a sloped continuum.
+
+    Plane 3 carries the true flux times a different constant per order (CERES
+    plane 3 is not on one scale), plus wild values over the outer 8 % of each
+    order (the flat division blowing up). Plane 5 is normalised order by order,
+    so its wing is gone.
+    """
+    cube = np.zeros((N_LAYERS, n_orders, 2000))
+    lo0 = 6300.0
+    true = lambda w: (1.0 + 2e-4 * (w - 6563.0)) * (1 - 0.3 * np.exp(-0.5 * ((w - 6563.0) / 80.0) ** 2))
+    for k in range(n_orders):
+        o = n_orders - 1 - k                      # order 0 is the bluest, as in merge_echelle
+        w = np.linspace(lo0 + 90.0 * k, lo0 + 90.0 * k + 120.0, 2000)
+        f = true(w)
+        edge = (w < w[0] + 0.08 * 120) | (w > w[-1] - 0.08 * 120)
+        cube[0, o] = w
+        cube[3, o] = f * steps[k]
+        cube[3, o][edge] *= 3.0
+        cube[4, o] = (1e4 / steps[k] ** 2) * np.ones_like(w)
+        cube[5, o] = f / np.polyval(np.polyfit(w, f, 2), w)
+        cube[6, o] = 1e4
+        cube[8, o] = 100.0
+    return cube, true
+
+
+def test_deblazed_merge_keeps_wings_and_joins_orders() -> None:
+    from ceres3.utils.activity import merge_echelle_deblazed
+
+    cube, true = _multi_order_cube()
+    w, f, e = merge_echelle_deblazed(cube)
+    assert np.all(np.diff(w) > 0)
+    # one scale everywhere (that of the reddest order), the wing intact
+    ratio = f / true(w)
+    assert np.std(ratio) / np.mean(ratio) < 1e-3
+    assert f[np.argmin(np.abs(w - 6563))] / f[np.argmin(np.abs(w - 6400))] == pytest.approx(
+        true(6563.0) / true(6400.0), rel=1e-3)
+    # errors are 1-sigma from the inverse variance, scaled with the flux
+    assert np.median(e / f * true(w)) == pytest.approx(0.01, rel=1e-3)
+
+
+def test_1d_file_carries_unnormalised_extension(tmp_path) -> None:
+    cube, true = _multi_order_cube()
+    out = tmp_path / "x_1d.fits"
+    compute_activity(cube, instrument="feros", output_1d_path=str(out))
+    with fits.open(out) as h:
+        assert h["SPECTRUM_1D"].header["FLUXTYPE"] == "normalised"
+        x = h["SPECTRUM_1D_FLUX"]
+        assert x.header["FLUXTYPE"] == "blaze-corrected"
+        w, f = x.data["WAVELENGTH"], x.data["FLUX"]
+        ratio = f / true(w)
+        assert np.std(ratio) / np.mean(ratio) < 1e-3
+        assert np.all(x.data["ERROR"] > 0)

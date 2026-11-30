@@ -185,3 +185,17 @@ def test_comparison_light_models_the_wings_of_the_lamp_lines(frame):
     bright = core > np.percentile(core, 99)
     faint = core < np.percentile(core, 50)
     assert np.median(wing[bright]) > 10 * max(np.median(np.abs(wing[faint])), 0.01)
+
+
+def test_the_comparison_aperture_keeps_its_line_wings(frame):
+    # the drift compares the comparison spectrum with ThAr references extracted
+    # without the lamp model, so the model stays out of the comparison aperture
+    blk = frame["blue"]
+    lamp = F.comparison_light(blk["data"], blk["Y"])
+    bac = G.get_scat(blk["data"] - lamp, blk["Y"], span=7, filt=F.SCATTERED_LIGHT_FILTER)
+    rows = np.arange(blk["data"].shape[0])[:, None]
+    for tr in range(1, len(blk["Y"]), 2):
+        inside = np.abs(rows - blk["Y"][tr][None, :]) <= F.COMPARISON_APERTURE
+        assert np.allclose(blk["new"][inside], bac[inside])
+        near = np.abs(rows - blk["Y"][tr][None, :]) >= F.COMPARISON_APERTURE + 1
+        assert np.any(lamp[near & (np.abs(rows - blk["Y"][tr][None, :]) <= 12)] > 1.0)

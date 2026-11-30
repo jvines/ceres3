@@ -1496,7 +1496,8 @@ def assess_calibration(calib_dir):
 # ---------------------------------------------------------------------------
 SCATTERED_LIGHT_SPAN = 7
 SCATTERED_LIGHT_FILTER = (5, 51)
-COMPARISON_LIGHT_VERSION = 1
+COMPARISON_LIGHT_VERSION = 2
+COMPARISON_APERTURE = 6      # ferospipe_fp ext_aperture
 SCATTERED_LIGHT_MODEL = (f'comparison_light v{COMPARISON_LIGHT_VERSION} + get_scat median '
                          f'span={SCATTERED_LIGHT_SPAN} filter={SCATTERED_LIGHT_FILTER[0]}x{SCATTERED_LIGHT_FILTER[1]}')
 
@@ -1525,8 +1526,9 @@ def comparison_light(data, centers, K=20, kfit=4, kout=4, dxw=12, filt=101, sat=
     the light at offset k minus its own running median along dispersion is
     sum_lag h_k(lag) E(x - lag). Columns near saturated lines are left out of the
     fit; their unknown core flux is inferred column by column from the light at
-    |k| = 4-5. The model is returned at |k| >= kout (outside the comparison
-    extraction aperture), zero elsewhere; a frame with fewer than min_lines
+    |k| = 4-5. The model is returned at |k| >= kout, zero closer to the trace
+    (scattered_light also leaves the comparison extraction aperture alone);
+    a frame with fewer than min_lines
     line columns (no lamp in the comparison fibre) gets a zero model.
     """
     from scipy import ndimage
@@ -1609,7 +1611,14 @@ def scattered_light(data, c_all, span=SCATTERED_LIGHT_SPAN, x0=0, y0=0, comparis
     x = x0 + np.arange(data.shape[1])
     centers = np.array([np.polyval(c, x) for c in np.atleast_2d(c_all)]) - y0
     lamp = comparison_light(data, centers) if comparison else np.zeros_like(data)
-    return lamp + GLOBALutils.get_scat(data - lamp, centers, span=span, filt=SCATTERED_LIGHT_FILTER)
+    bac = GLOBALutils.get_scat(data - lamp, centers, span=span, filt=SCATTERED_LIGHT_FILTER)
+    # The comparison spectrum keeps its own line wings: the drift is measured
+    # against ThAr references extracted without this model, and taking the
+    # wings out of the comparison aperture alone moved it by ~18 m/s (beta Vir).
+    rows = np.arange(data.shape[0])[:, None]
+    for yc in centers[1::2]:
+        lamp[np.abs(rows - yc[None, :]) <= COMPARISON_APERTURE + 0.5] = 0.0
+    return lamp + bac
 
 
 # ---------------------------------------------------------------------------

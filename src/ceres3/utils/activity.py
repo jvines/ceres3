@@ -207,9 +207,11 @@ def merge_echelle(spec, wav_idx=0, flux_idx=5, err_idx=6, snr_idx=8):
     return wavelength, flux, error
 
 
-# Outer fraction of each order dropped before the blaze-corrected merge (the flat
-# division blows up there), and the trim used when measuring order-to-order scales.
-DEBLAZED_TRIM = 0.10
+# Outer fraction of each order dropped before the blaze-corrected merge, and the
+# trim used when measuring order-to-order scales. On FEROS the outer ~3 % of an
+# order is zero or garbage; from 5 % in, neighbouring orders agree to <= 2 % on
+# beta Vir (S/N 400-650), so 5 % keeps a ~30 A overlap for the crossfade.
+DEBLAZED_TRIM = 0.05
 DEBLAZED_TRIM_OVERLAP = 0.05
 
 
@@ -224,12 +226,14 @@ def merge_echelle_deblazed(spec, wav_idx=0, flux_idx=3, ivar_idx=4, snr_idx=8,
     is multiplied by one constant, the median flux ratio to its redder neighbour
     over their overlap, chained from the reddest order; a constant per order
     leaves line wings untouched. The outer ``trim`` of every order is dropped.
-    The orders are then stitched at the S/N crossover like ``merge_echelle``.
+    In every overlap the two orders are blended with weights inverse variance
+    times a linear taper (0 at an order's trimmed edge, 1 at its neighbour's),
+    so the merged spectrum has no step where one order hands over to the next.
 
     Returns wavelength, flux and 1-sigma error (from the inverse variance plane).
     """
     spec = np.array(spec, dtype=float, copy=True)
-    W, F, V, S = spec[wav_idx], spec[flux_idx], spec[ivar_idx], spec[snr_idx]
+    W, F, V = spec[wav_idx], spec[flux_idx], spec[ivar_idx]
     n_orders = W.shape[0]
 
     def good(o):
@@ -264,22 +268,58 @@ def merge_echelle_deblazed(spec, wav_idx=0, flux_idx=3, ivar_idx=4, snr_idx=8,
         if len(q) >= 20:
             scale[b] = scale[r] * np.median(q)
 
+    # Crossfade instead of a hard stitch: in the overlap of two neighbouring
+    # orders each one is weighted by its inverse variance times a linear taper
+    # that runs from 0 at its own trimmed edge to 1 at the neighbour's edge.
+    # Any residual mismatch between the scaled orders becomes a ramp across the
+    # overlap instead of a step at the S/N crossover.
+    pieces = []
     for o in range(n_orders):
-        g = good(o)
-        if g.any():
-            lo, hi = W[o][g].min(), W[o][g].max()
-            cut = ~((W[o] > lo + trim * (hi - lo)) & (W[o] < hi - trim * (hi - lo)))
-            F[o][cut] = np.nan
-            V[o][cut] = 0.0
-            S[o][cut] = 0.0
-        F[o] *= scale[o]
-        V[o] /= scale[o] ** 2
+        g = good(o) & (V[o] > 0)
+        if g.sum() < 2:
+            continue
+        lo, hi = W[o][g].min(), W[o][g].max()
+        k = g & (W[o] > lo + trim * (hi - lo)) & (W[o] < hi - trim * (hi - lo))
+        if k.sum() < 2:
+            continue
+        p = np.argsort(W[o][k])
+        pieces.append((W[o][k][p], F[o][k][p] * scale[o], V[o][k][p] / scale[o] ** 2))
+    if not pieces:
+        return np.array([]), np.array([]), np.array([])
+    pieces.sort(key=lambda x: x[0][0])
+    edges = [(w[0], w[-1]) for w, _, _ in pieces]
 
-    wavelength, flux, ivar = merge_echelle(spec, wav_idx=wav_idx, flux_idx=flux_idx,
-                                           err_idx=ivar_idx, snr_idx=snr_idx)
+    def taper(i, x):
+        lo, hi = edges[i]
+        t = np.ones_like(x)
+        if i > 0 and edges[i - 1][1] > lo:            # overlap with the bluer order
+            t = np.minimum(t, (x - lo) / (edges[i - 1][1] - lo))
+        if i + 1 < len(edges) and edges[i + 1][0] < hi:   # overlap with the redder order
+            t = np.minimum(t, (hi - x) / (hi - edges[i + 1][0]))
+        return np.clip(t, 0.0, 1.0)
+
+    # output grid: each order's own pixels from the bluer order's red edge on
+    grid = []
+    for i, (w, _, _) in enumerate(pieces):
+        start = edges[i - 1][1] if i > 0 else -np.inf
+        stop = edges[i][1]
+        grid.append(w[(w > start) & (w <= stop)])
+    wavelength = np.concatenate(grid)
+    num = np.zeros_like(wavelength)
+    den = np.zeros_like(wavelength)
+    var = np.zeros_like(wavelength)
+    for i, (w, f, v) in enumerate(pieces):
+        m = (wavelength >= w[0]) & (wavelength <= w[-1])
+        x = wavelength[m]
+        iv, t = np.interp(x, w, v), taper(i, x)
+        num[m] += iv * t * np.interp(x, w, f)
+        den[m] += iv * t
+        var[m] += iv * t ** 2
     with np.errstate(divide='ignore', invalid='ignore'):
-        error = np.where(ivar > 0, 1.0 / np.sqrt(ivar), np.inf)
-    keep = (wavelength > 0) & np.isfinite(flux) & np.isfinite(error)
+        flux = num / den
+        # variance of the weighted mean: sum(w^2 / ivar) / (sum w)^2, w = ivar * taper
+        error = np.sqrt(var) / den
+    keep = (den > 0) & np.isfinite(flux) & np.isfinite(error) & (error > 0)
     return wavelength[keep], flux[keep], error[keep]
 
 

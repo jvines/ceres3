@@ -246,7 +246,7 @@ def _multi_order_cube(n_orders=6, steps=(1.0, 1.15, 0.85, 1.2, 0.9, 1.05)):
 
     Plane 3 carries the true flux times a different constant per order (CERES
     plane 3 is not on one scale), plus wild values over the outer 8 % of each
-    order (the flat division blowing up). Plane 5 is normalised order by order,
+    order (the zeroed or blown-up flat division at the order ends). Plane 5 is normalised order by order,
     so its wing is gone.
     """
     cube = np.zeros((N_LAYERS, n_orders, 2000))
@@ -256,7 +256,7 @@ def _multi_order_cube(n_orders=6, steps=(1.0, 1.15, 0.85, 1.2, 0.9, 1.05)):
         o = n_orders - 1 - k                      # order 0 is the bluest, as in merge_echelle
         w = np.linspace(lo0 + 90.0 * k, lo0 + 90.0 * k + 120.0, 2000)
         f = true(w)
-        edge = (w < w[0] + 0.08 * 120) | (w > w[-1] - 0.08 * 120)
+        edge = (w < w[0] + 0.04 * 120) | (w > w[-1] - 0.04 * 120)
         cube[0, o] = w
         cube[3, o] = f * steps[k]
         cube[3, o][edge] *= 3.0
@@ -294,3 +294,78 @@ def test_1d_file_carries_unnormalised_extension(tmp_path) -> None:
         ratio = f / true(w)
         assert np.std(ratio) / np.mean(ratio) < 1e-3
         assert np.all(x.data["ERROR"] > 0)
+
+
+def test_deblazed_merge_crossfades_mismatched_orders() -> None:
+    """A residual tilt between two scaled orders becomes a ramp, not a step."""
+    from ceres3.utils.activity import merge_echelle_deblazed
+
+    cube = np.zeros((N_LAYERS, 2, 2000))
+    for o, (lo, tilt) in enumerate(((6400.0, 0.0), (6300.0, 0.04))):
+        w = np.linspace(lo, lo + 140.0, 2000)
+        cube[0, o] = w
+        # order 1 (bluer) drifts by 4 % across its length relative to order 0
+        cube[3, o] = 1.0 + tilt * (w - lo) / 140.0
+        cube[4, o] = 1e6
+        cube[8, o] = 100.0
+    w, f, e = merge_echelle_deblazed(cube)
+    assert np.all(np.diff(w) > 0)
+    # the largest pixel-to-pixel change is a small fraction of the mismatch
+    assert np.max(np.abs(np.diff(f))) < 2e-4
+    # outside the overlap each order is returned untouched (up to its scale)
+    red = w > 6300.0 + 140.0 * 0.95
+    assert np.allclose(f[red], f[red][0], rtol=1e-9)
+    # the error is the inverse-variance combination: smaller inside the overlap
+    ovl = (w > 6400.0 + 7.0) & (w < 6433.0)
+    assert np.all(e[ovl] <= e[red].max() * (1 + 1e-9))
+
+
+def _beta_vir_cube():
+    """Orders 0, 1, 12, 13, 17, 18 and 19 of a real FEROS CERES cube of beta Vir
+    (HD 102870, 2012-06-06), planes 0, 3, 4 and 8; the rest are zero."""
+    import pathlib
+    z = np.load(pathlib.Path(__file__).parent / "data" / "feros_betavir_orders.npz")
+    return z["cube"].astype(float), list(z["orders"])
+
+
+def _smoothed_step(w, f, cube):
+    """Largest jump in merged / (as observed) redder-order plane 3, on 1-A medians smoothed
+    over 5 A, from 6 % into the red order to 15 A past the overlap. Stellar
+    lines cancel because both are the same star on one wavelength solution;
+    what is left is how the merge hands over from one order to the next."""
+    from scipy.ndimage import median_filter
+
+    W0, F0, W1 = cube[0, 0], cube[3, 0], cube[0, 1]
+    g = (W0 > 0) & np.isfinite(F0) & (F0 > 0)
+    a0, b0 = W0[g].min(), W0[g].max()
+    hi = min(b0, W1[W1 > 0].max())
+    grid = np.arange(a0 + 0.06 * (b0 - a0), hi + 15, 1.0)
+    r = f / np.interp(w, W0[g], F0[g])
+    prof = np.array([np.median(r[(w >= x) & (w < x + 1)]) for x in grid])
+    sm = median_filter(prof / np.median(prof[-6:]), 5)
+    return np.max(np.abs(np.diff(sm))[3:-3])
+
+
+@pytest.mark.parametrize("pair", [(0, 1), (2, 3), (4, 5)])
+@pytest.mark.parametrize("excess", [0.0, 0.08])
+def test_deblazed_merge_has_no_step_on_real_feros_joins(pair, excess) -> None:
+    """Real FEROS orders of beta Vir (Halpha 0/1, Hbeta 12/13, 17/18).
+
+    As observed, the scaled orders agree to 0.3 %. Faint stars do not: on
+    TOI-4939 frames the redder order runs 5-13 % high at the Halpha crossover,
+    an excess that grows toward its low-blaze blue end. An additive excess of
+    that kind (8 % of the continuum at the trimmed edge, decaying over 15 A)
+    is injected into the redder order: the hard S/N-crossover stitch turns it
+    into a step (10 % at Halpha, 2.4 % at Hbeta), the crossfade into a ramp
+    with no 5-A-smoothed jump above 1 % (0.5 % without the excess)."""
+    from ceres3.utils.activity import merge_echelle_deblazed
+
+    cube, _ = _beta_vir_cube()
+    sub = cube[:, list(pair)].copy()
+    W, F = sub[0, 0], sub[3, 0]
+    g = (W > 0) & np.isfinite(F) & (F > 0)
+    lo = W[g].min() + 0.05 * np.ptp(W[g])
+    F[g] += excess * np.percentile(F[g], 90) * np.exp(-np.clip(W[g] - lo, 0, None) / 15.0)
+    w, f, e = merge_echelle_deblazed(sub)
+    assert np.all(np.diff(w) > 0) and np.all(e > 0)
+    assert _smoothed_step(w, f, cube[:, list(pair)]) < (5e-3 if excess == 0 else 1e-2)

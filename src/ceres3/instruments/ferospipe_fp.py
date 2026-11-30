@@ -1398,11 +1398,10 @@ for fsim in comp_list:
     data = data.T
 
     bacfile = dirout + 'BAC_' + fsim.split('/')[-1][:-4]+'fits'
+    # Cached BAC files are only kept under a provenance record with the same
+    # scattered-light model (ferosutils_fp.stale_science_products).
     if (os.access(bacfile,os.F_OK))==False:
-        Centers = np.zeros((len(c_all),data.shape[1]))
-        for i in range(c_all.shape[0]):
-            Centers[i,:]=np.polyval(c_all[i,:],np.arange(len(Centers[i,:])))
-        bac = GLOBALutils.get_scat(data,Centers,span=10)
+        bac = ferosutils_fp.scattered_light(data, c_all)
         hdbac = pyfits.PrimaryHDU( bac )
         hdbac.writeto(bacfile, overwrite=True)
     else:
@@ -1410,10 +1409,7 @@ for fsim in comp_list:
             bac = pyfits.getdata(bacfile)
         except Exception:
             os.remove(bacfile)
-            Centers = np.zeros((len(c_all),data.shape[1]))
-            for i in range(c_all.shape[0]):
-                Centers[i,:]=np.polyval(c_all[i,:],np.arange(len(Centers[i,:])))
-            bac = GLOBALutils.get_scat(data,Centers,span=10)
+            bac = ferosutils_fp.scattered_light(data, c_all)
             hdbac = pyfits.PrimaryHDU( bac )
             hdbac.writeto(bacfile, overwrite=True)
     data -= bac

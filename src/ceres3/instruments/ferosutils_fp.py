@@ -1467,6 +1467,36 @@ def assess_calibration(calib_dir):
 
 
 # ---------------------------------------------------------------------------
+# Scattered light of a science frame.
+#
+# GLOBALutils.get_scat samples the background in each column between every pair of
+# neighbouring traces, at pixels at least ``span`` px from both trace centres. FEROS
+# traces sit 17.3-18.7 px apart within an order (ob-co) and 12.6-19.7 px apart
+# between orders (co-ob), so the span of 10 px ferospipe used left no pixel in
+# any gap of the reddest orders: under the used orders 0-2 the model was a straight
+# line from below trace 0 to the first sampled gap, hundreds of px away. It missed
+# the scattered light there by up to 25 counts/px (the halo of the saturated lamp
+# lines of the comparison fibres next to Halpha) and left an additive excess in the
+# extracted flux, +80 % at the blue end of order 0 on TOI-4939 (V~10.5, 1200 s),
+# that bright stars do not show. 7 px is one beyond the extraction aperture
+# (ext_aperture = 6): the stellar profile is down to <0.2 % of its peak there, and
+# every gap keeps 3-7 sampled px.
+# ---------------------------------------------------------------------------
+SCATTERED_LIGHT_SPAN = 7
+SCATTERED_LIGHT_MODEL = f'get_scat median span={SCATTERED_LIGHT_SPAN}'
+
+
+def scattered_light(data, c_all, span=SCATTERED_LIGHT_SPAN, x0=0, y0=0):
+    """Scattered-light model of a (transposed) FEROS frame from its traces c_all.
+
+    data may be a cutout whose first column is detector column x0 and first row
+    detector row y0 (the trace polynomials are in detector coordinates)."""
+    x = x0 + np.arange(data.shape[1])
+    centers = np.array([np.polyval(c, x) for c in np.atleast_2d(c_all)]) - y0
+    return GLOBALutils.get_scat(np.asarray(data, dtype=float), centers, span=span)
+
+
+# ---------------------------------------------------------------------------
 # Provenance of the products a science run caches in its output directory.
 #
 # ferospipe_fp reuses the science extractions (*.spec.*.fits.S), scattered-light
@@ -1482,7 +1512,7 @@ _EXTRACTION_PRODUCTS = ('*.spec.ob.fits.S', '*.spec.co.fits.S', '*.spec.simple.o
                         '*.spec.simple.co.fits.S', 'BAC_*.fits', '*fplines.pkl')
 # additionally depend on the reference wavelength solution
 _WAVELENGTH_PRODUCTS = ('*_stellar_pars.txt',)
-_EXTRACTION_KEYS = ('calib_dir', 'trace_sha1', 'flat_sha1', 'masterbias_sha1')
+_EXTRACTION_KEYS = ('calib_dir', 'trace_sha1', 'flat_sha1', 'masterbias_sha1', 'scattered_light')
 
 
 def _sha1_of(path):
@@ -1504,6 +1534,7 @@ def extraction_provenance(calib_dir, reference_pkl=None):
             'trace_sha1': _sha1_of(os.path.join(calib_dir, 'trace.pkl')),
             'flat_sha1': _sha1_of(os.path.join(calib_dir, 'Flat.fits')),
             'masterbias_sha1': _sha1_of(os.path.join(calib_dir, 'MasterBias.fits')),
+            'scattered_light': SCATTERED_LIGHT_MODEL,
             'reference_pkl': ref, 'reference_sha1': _sha1_of(ref),
             'ceres3_version': _ceres3_version()}
 
@@ -1513,8 +1544,9 @@ def stale_science_products(dirout, provenance):
     Cached science products in dirout that were not made with ``provenance``.
 
     With no recorded provenance (a directory written before ceres3 1.2) every
-    cached product is presumed stale. A different trace, flat, bias or calibration
-    directory invalidates everything; a different reference solution only the
+    cached product is presumed stale. A different trace, flat, bias, calibration
+    directory or scattered-light model invalidates everything; a different reference
+    solution only the
     products that depend on the wavelength scale.
     """
     def found(patterns):

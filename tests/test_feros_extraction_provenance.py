@@ -77,6 +77,19 @@ def test_another_calibration_invalidates_every_extraction(tmp_path, what):
     assert _names(F.stale_science_products(sci, prov)) == sorted(CACHED + STELLAR)
 
 
+def test_extractions_made_with_another_scattered_light_model_are_stale(tmp_path):
+    # Every directory reduced before the span-7 background (no 'scattered_light' in
+    # its record) holds BAC files and extractions with the old model: rebuild them.
+    cal, sci = _calib(tmp_path), _science(tmp_path)
+    prov = F.extraction_provenance(cal, cal / "FEROS.r.wavsolpars.pkl")
+    assert prov["scattered_light"] == F.SCATTERED_LIGHT_MODEL
+    old = {k: v for k, v in prov.items() if k != "scattered_light"}
+    F.write_extraction_provenance(sci, old)
+    assert _names(F.stale_science_products(sci, prov)) == sorted(CACHED + STELLAR)
+    F.write_extraction_provenance(sci, dict(prov, scattered_light="get_scat median span=10"))
+    assert _names(F.stale_science_products(sci, prov)) == sorted(CACHED + STELLAR)
+
+
 def test_another_reference_only_invalidates_wavelength_products(tmp_path):
     cal, sci = _calib(tmp_path), _science(tmp_path)
     F.write_extraction_provenance(sci, F.extraction_provenance(cal, cal / "FEROS.r.wavsolpars.pkl"))

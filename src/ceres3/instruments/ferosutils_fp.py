@@ -1512,7 +1512,7 @@ _EXTRACTION_PRODUCTS = ('*.spec.ob.fits.S', '*.spec.co.fits.S', '*.spec.simple.o
                         '*.spec.simple.co.fits.S', 'BAC_*.fits', '*fplines.pkl')
 # additionally depend on the reference wavelength solution
 _WAVELENGTH_PRODUCTS = ('*_stellar_pars.txt',)
-_EXTRACTION_KEYS = ('calib_dir', 'trace_sha1', 'flat_sha1', 'masterbias_sha1')
+_EXTRACTION_KEYS = ('calib_dir', 'trace_sha1', 'flat_sha1', 'masterbias_sha1', 'scattered_light')
 
 
 def _sha1_of(path):
@@ -1534,6 +1534,7 @@ def extraction_provenance(calib_dir, reference_pkl=None):
             'trace_sha1': _sha1_of(os.path.join(calib_dir, 'trace.pkl')),
             'flat_sha1': _sha1_of(os.path.join(calib_dir, 'Flat.fits')),
             'masterbias_sha1': _sha1_of(os.path.join(calib_dir, 'MasterBias.fits')),
+            'scattered_light': SCATTERED_LIGHT_MODEL,
             'reference_pkl': ref, 'reference_sha1': _sha1_of(ref),
             'ceres3_version': _ceres3_version()}
 
@@ -1543,8 +1544,9 @@ def stale_science_products(dirout, provenance):
     Cached science products in dirout that were not made with ``provenance``.
 
     With no recorded provenance (a directory written before ceres3 1.2) every
-    cached product is presumed stale. A different trace, flat, bias or calibration
-    directory invalidates everything; a different reference solution only the
+    cached product is presumed stale. A different trace, flat, bias, calibration
+    directory or scattered-light model invalidates everything; a different reference
+    solution only the
     products that depend on the wavelength scale.
     """
     def found(patterns):

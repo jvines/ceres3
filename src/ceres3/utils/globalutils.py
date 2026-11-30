@@ -914,7 +914,7 @@ def _median_filter_strips(a, size, nthreads=None):
     return out
 
 
-def get_scat(sc,lim,span = 7, typ='median', allow_neg=False,option=0):
+def get_scat(sc,lim,span = 7, typ='median', allow_neg=False,option=0,filt=(5,15)):
         scat = np.zeros(sc.shape)
         ejeX = np.arange(sc.shape[0])
 
@@ -1018,7 +1018,7 @@ def get_scat(sc,lim,span = 7, typ='median', allow_neg=False,option=0):
         #plot(scat[:,1000])
         #show()
         #plot(scat[1000])
-        scat = _median_filter_strips(scat,(5,15))
+        scat = _median_filter_strips(scat,tuple(filt))
         #plot(scat[1000])
         #show()
         return scat

@@ -1,7 +1,6 @@
 import matplotlib.pyplot as plt
 import os
 import sys
-print(sys.path)
 
 import numpy
 import scipy

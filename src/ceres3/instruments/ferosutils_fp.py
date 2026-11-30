@@ -1481,19 +1481,135 @@ def assess_calibration(calib_dir):
 # that bright stars do not show. 7 px is one beyond the extraction aperture
 # (ext_aperture = 6): the stellar profile is down to <0.2 % of its peak there, and
 # every gap keeps 3-7 sampled px.
+#
+# The comparison fibre's lamp lines put light outside their own trace: a wing of
+# ~1e-2 of the line at 6 px, ~1e-4 per px out to 20 px, spread over ~+-10 columns
+# along dispersion. With the sampled px now as close as 7 px to a comparison trace,
+# that light biased the background knots of every column with a bright line, and
+# the object aperture 12.6-19.7 px from the comparison trace below it gets its own
+# share. comparison_light models it per frame (below) and is subtracted before the
+# background is fitted; the background itself is then smooth along dispersion, and
+# its knots are median-filtered over 51 columns instead of 15, which suppresses
+# their noise. On TOI-4939 the two orders that share Halpha then agree to <=1 % in
+# each half of their overlap (they were 2-6 % apart with the span-7 background
+# alone); bright stars change by <0.15 % per order.
 # ---------------------------------------------------------------------------
 SCATTERED_LIGHT_SPAN = 7
-SCATTERED_LIGHT_MODEL = f'get_scat median span={SCATTERED_LIGHT_SPAN}'
+SCATTERED_LIGHT_FILTER = (5, 51)
+COMPARISON_LIGHT_VERSION = 1
+SCATTERED_LIGHT_MODEL = (f'comparison_light v{COMPARISON_LIGHT_VERSION} + get_scat median '
+                         f'span={SCATTERED_LIGHT_SPAN} filter={SCATTERED_LIGHT_FILTER[0]}x{SCATTERED_LIGHT_FILTER[1]}')
 
 
-def scattered_light(data, c_all, span=SCATTERED_LIGHT_SPAN, x0=0, y0=0):
+def _rectify(data, yc, ks):
+    """data sampled at rows yc(x) + k for each k in ks (linear in y): (len(ks), ncols)."""
+    nrow, ncol = data.shape
+    x = np.arange(ncol)
+    yy = yc[None, :] + ks[:, None]
+    i0 = np.clip(np.floor(yy).astype(int), 0, nrow - 2)
+    f = np.clip(yy - i0, 0, 1)
+    return data[i0, x] * (1 - f) + data[i0 + 1, x] * f
+
+
+def comparison_light(data, centers, K=20, kfit=4, kout=4, dxw=12, filt=101, sat=60000.,
+                     min_lines=50, line_min=200.):
+    """Light of the comparison-fibre lamp lines outside their own trace.
+
+    data: (transposed) frame, rows cross-dispersion; centers: (ntrace, ncols) trace
+    centres in its pixels, object and comparison interleaved (comparison = odd rows).
+
+    Each comparison trace's line excess E(x) (7-px core sum minus its 51-column
+    running median, clipped at 0) is the source. A kernel h_k(lag) for every
+    offset k (kfit <= |k| <= K px from the trace centre) and lag (|lag| <= dxw
+    columns) is fitted by least squares over all comparison traces of the frame:
+    the light at offset k minus its own running median along dispersion is
+    sum_lag h_k(lag) E(x - lag). Columns near saturated lines are left out of the
+    fit; their unknown core flux is inferred column by column from the light at
+    |k| = 4-5. The model is returned at |k| >= kout (outside the comparison
+    extraction aperture), zero elsewhere; a frame with fewer than min_lines
+    line columns (no lamp in the comparison fibre) gets a zero model.
+    """
+    from scipy import ndimage
+    from numpy.lib.stride_tricks import sliding_window_view
+    data = np.asarray(data, dtype=float)
+    nrow, ncol = data.shape
+    ks = np.arange(-K, K + 1)
+    core = np.abs(ks) <= 3
+    lags = np.arange(-dxw, dxw + 1)
+    R, E, Sat, Raw = {}, {}, {}, {}
+    for j in range(1, centers.shape[0], 2):
+        yc = centers[j]
+        if not np.any((yc > -K) & (yc < nrow + K)):
+            continue
+        r = _rectify(data, yc, ks.astype(float))
+        s = r[core].sum(0)
+        e = s - ndimage.median_filter(s, 51, mode='nearest')
+        R[j], E[j] = r, np.clip(e, 0, None)
+        Raw[j] = r[core].max(0) > sat
+        Sat[j] = ndimage.binary_dilation(Raw[j], iterations=20)
+    H = np.zeros((len(ks), len(lags)))
+    M = np.zeros_like(data)
+    if sum(int(((E[j] > line_min) & ~Sat[j]).sum()) for j in E) < min_lines:
+        return M
+
+    def design(e):        # X[x, i] = e[x - lags[i]] (zero outside)
+        p = np.concatenate([np.zeros(dxw), e, np.zeros(dxw)])
+        return sliding_window_view(p, len(lags))[:, ::-1]
+
+    good = {}
+    for j in E:
+        g = ~Sat[j]
+        g[:dxw] = False
+        g[-dxw:] = False
+        good[j] = g
+    X = np.concatenate([design(E[j])[good[j]] for j in E])
+    for ik, k in enumerate(ks):
+        if abs(k) < kfit:
+            continue
+        b = np.concatenate([(R[j][ik] - ndimage.median_filter(R[j][ik], filt, mode='nearest'))[good[j]]
+                            for j in E])
+        m = np.ones(len(b), bool)
+        for _ in range(3):
+            h = np.linalg.lstsq(X[m], b[m], rcond=None)[0]
+            res = b - X @ h
+            m = np.abs(res) < 5 * (1.4826 * np.median(np.abs(res[m])) + 1e-9)
+        H[ik] = h
+
+    wing = [ik for ik, k in enumerate(ks) if abs(k) in (4, 5)]
+    hw = H[wing].sum(1)
+    x = np.arange(ncol)
+    for j in E:
+        e = E[j].copy()
+        if Raw[j].any() and np.all(hw > 0):
+            t = np.stack([R[j][ik] - ndimage.median_filter(R[j][ik], filt, mode='nearest') for ik in wing])
+            est = np.median(t / hw[:, None], 0)
+            reg = ndimage.binary_dilation(Raw[j], iterations=3)
+            e[reg] = np.maximum(e[reg], est[reg])
+        W = np.stack([np.convolve(e, H[ik], mode='same') for ik in range(len(ks))])
+        W[np.abs(ks) < kout] = 0.0
+        y0 = np.floor(centers[j]).astype(int)
+        for dr in range(-K, K + 2):
+            rows = y0 + dr
+            kk = rows - centers[j]
+            ok = (rows >= 0) & (rows < nrow) & (kk >= -K) & (kk <= K)
+            i0 = np.clip(np.floor(kk).astype(int) + K, 0, 2 * K - 1)
+            f = kk - np.floor(kk)
+            M[rows[ok], x[ok]] += (W[i0, x] * (1 - f) + W[np.clip(i0 + 1, 0, 2 * K), x] * f)[ok]
+    return M
+
+
+def scattered_light(data, c_all, span=SCATTERED_LIGHT_SPAN, x0=0, y0=0, comparison=True):
     """Scattered-light model of a (transposed) FEROS frame from its traces c_all.
 
+    The comparison-fibre line light (comparison_light) plus the inter-order
+    background fitted after removing it; subtract the sum from the frame.
     data may be a cutout whose first column is detector column x0 and first row
     detector row y0 (the trace polynomials are in detector coordinates)."""
+    data = np.asarray(data, dtype=float)
     x = x0 + np.arange(data.shape[1])
     centers = np.array([np.polyval(c, x) for c in np.atleast_2d(c_all)]) - y0
-    return GLOBALutils.get_scat(np.asarray(data, dtype=float), centers, span=span)
+    lamp = comparison_light(data, centers) if comparison else np.zeros_like(data)
+    return lamp + GLOBALutils.get_scat(data - lamp, centers, span=span, filt=SCATTERED_LIGHT_FILTER)
 
 
 # ---------------------------------------------------------------------------

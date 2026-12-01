@@ -1,5 +1,5 @@
 project('ceres3', 'c', 'fortran',
-    version: '1.3.10',
+    version: '1.3.11',
     default_options: ['warning_level=1'],
 )
 
